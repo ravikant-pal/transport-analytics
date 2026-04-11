@@ -1,0 +1,8 @@
+kafka-python
+requests
+python-dateutil
+snowflake-connector-python
+pandas
+python-dotenv
+pyspark==3.5.0
+great-expectations
