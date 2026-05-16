@@ -1,12 +1,17 @@
 version: '3.8'
 
 services:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Kafka & Zookeeper (existing)
+  # ─────────────────────────────────────────────────────────────────────────────
   zookeeper:
     image: confluentinc/cp-zookeeper:7.4.0
     container_name: zookeeper
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
 
   kafka:
     image: confluentinc/cp-kafka:7.4.0
@@ -15,6 +20,7 @@ services:
       - zookeeper
     ports:
       - "9092:9092"
+      - "29092:29092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -22,6 +28,12 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_NUM_PARTITIONS: 4
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+    volumes:
+      - kafka-data:/var/lib/kafka/data
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -34,11 +46,99 @@ services:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
 
+  # ─────────────────────────────────────────────────────────────────────────────
+  # PostgreSQL (NEW)
+  # ─────────────────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: transport
+      POSTGRES_PASSWORD: transport123
+      POSTGRES_DB: train_tracking
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./warehouse/ddl:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transport"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Redis (NEW)
+  # ─────────────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Apache Flink (NEW)
+  # ─────────────────────────────────────────────────────────────────────────────
+  flink-jobmanager:
+    image: flink:1.17.2
+    container_name: flink-jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_ENV_JAVA_OPTS: "-Dfile.encoding=UTF-8"
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        parallelism.default: 2
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink/checkpoints
+        execution.checkpointing.interval: 60s
+        state.savepoints.dir: file:///tmp/flink/savepoints
+        metrics.reporter.slf4j.class: org.apache.flink.metrics.slf4j.Slf4jReporter
+    volumes:
+      - ./flink/jobs:/opt/flink/usrlib
+      - flink-checkpoints:/tmp/flink
+    command: jobmanager
+    depends_on:
+      - kafka
+
+  flink-taskmanager:
+    image: flink:1.17.2
+    container_name: flink-taskmanager
+    depends_on:
+      - flink-jobmanager
+    environment:
+      FLINK_ENV_JAVA_OPTS: "-Dfile.encoding=UTF-8"
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 2
+    volumes:
+      - ./flink/jobs:/opt/flink/usrlib
+      - flink-checkpoints:/tmp/flink
+    command: taskmanager
+    deploy:
+      replicas: 2
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Metabase (existing)
+  # ─────────────────────────────────────────────────────────────────────────────
   metabase:
     image: metabase/metabase:latest
     container_name: metabase
     ports:
       - "3000:3000"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Airflow (existing)
+  # ─────────────────────────────────────────────────────────────────────────────
   airflow:
     image: apache/airflow:2.8.0
     container_name: airflow
@@ -55,15 +155,21 @@ services:
       - ./data:/opt/airflow/data
       - ./.env:/opt/airflow/.env
     command: standalone
+    depends_on:
+      - postgres
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Spark (existing)
+  # ─────────────────────────────────────────────────────────────────────────────
   spark-master:
     image: apache/spark:3.5.0
     container_name: spark-master
     command: >
       /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
     ports:
-      - "7077:7077"   # Spark master port
-      - "8082:8080"   # Spark master UI
-      - "4040:4040"   # Spark application UI
+      - "7077:7077"
+      - "8082:8080"
+      - "4040:4040"
     environment:
       - SPARK_MASTER_HOST=spark-master
       - SPARK_MASTER_PORT=7077
@@ -84,17 +190,129 @@ services:
       - SPARK_WORKER_CORES=2
       - SPARK_WORKER_MEMORY=2g
     ports:
-      - "8083:8081"   # Worker UI
+      - "8083:8081"
     volumes:
       - ./processing:/opt/processing
       - ./data:/opt/data
     networks:
       - spark-net
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Maven Builder (for building Flink JAR without host dependencies)
+  # ─────────────────────────────────────────────────────────────────────────────
+  maven-builder:
+    image: maven:3.9-eclipse-temurin-17
+    container_name: maven-builder
+    working_dir: /app
+    volumes:
+      - ./flink/jobs:/app
+      - ./flink/jobs/target:/app/target
+    command: ["tail", "-f", "/dev/null"]
+    networks:
+      - default
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # REST API
+  # ─────────────────────────────────────────────────────────────────────────────
+  api:
+    image: python:3.11-slim
+    container_name: train-tracking-api
+    working_dir: /app
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./api:/app
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=train_tracking
+      - POSTGRES_USER=transport
+      - POSTGRES_PASSWORD=transport123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    command: >
+      sh -c "pip install -r requirements.txt && python app.py"
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - default
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Monitoring - Prometheus (for Flink metrics)
+  # ─────────────────────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    networks:
+      - default
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Monitoring - Grafana (for visualization)
+  # ─────────────────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/dashboards:/etc/grafana/provisioning/dashboards
+    depends_on:
+      - prometheus
+    networks:
+      - default
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Dashboard UI
+  # ─────────────────────────────────────────────────────────────────────────────
+  dashboard:
+    image: python:3.11-slim
+    container_name: train-tracking-dashboard
+    working_dir: /app
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./dashboard:/app
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=train_tracking
+      - POSTGRES_USER=transport
+      - POSTGRES_PASSWORD=transport123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    command: >
+      sh -c "pip install flask flask-cors psycopg2-binary redis && python app.py"
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - default
+
+volumes:
+  kafka-data:
+  postgres-data:
+  redis-data:
+  flink-checkpoints:
+  prometheus-data:
+  grafana-data:
+
 networks:
   spark-net:
     driver: bridge
   default:
-    external: true
-    name: transport-analytics_default
-
-  
+    driver: bridge

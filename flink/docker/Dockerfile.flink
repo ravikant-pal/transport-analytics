@@ -1,0 +1,21 @@
+# Dockerfile for building the Flink job JAR
+FROM maven:3.9-eclipse-temurin-8 AS builder
+
+WORKDIR /app
+
+# Copy pom.xml and source
+COPY pom.xml .
+COPY src ./src
+
+# Build the JAR with dependencies
+RUN mvn clean package -DskipTests
+
+# Final stage - just copy the JAR
+FROM openjdk:8-jre-slim
+WORKDIR /app
+COPY --from=builder /app/target/train-tracking-*.jar ./train-tracking.jar
+
+ENV FLINK_HOME=/opt/flink
+ENV PATH=$FLINK_HOME/bin:$PATH
+
+ENTRYPOINT ["java", "-jar", "train-tracking.jar"]
